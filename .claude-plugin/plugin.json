@@ -1,0 +1,6 @@
+{
+  "name": "audio-onnx-export",
+  "version": "0.1.0",
+  "description": "Audio model ONNX export rules with in-graph FFT/feature extraction, quantized variants, and verification guidance.",
+  "skills": "./skills"
+}

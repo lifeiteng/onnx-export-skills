@@ -1,0 +1,17 @@
+{
+  "name": "audio-onnx-skills",
+  "owner": {
+    "name": "Feiteng Li"
+  },
+  "metadata": {
+    "description": "Marketplace for reusable audio ONNX export skills"
+  },
+  "plugins": [
+    {
+      "name": "audio-onnx-export",
+      "source": "./",
+      "description": "Audio model ONNX export rules with in-graph FFT, fp32/int8/int4 export, verification, and reporting",
+      "version": "0.1.0"
+    }
+  ]
+}

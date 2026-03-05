@@ -1,0 +1,27 @@
+[project]
+name = "audio-onnx-export-skills"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "colorful",
+  "numpy",
+  "onnx",
+  "onnxruntime",
+  "torch",
+  "torchaudio",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = [
+  ".git",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
