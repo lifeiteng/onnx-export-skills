@@ -169,16 +169,106 @@ Common weight prefixes to exclude (model-dependent):
 - `prediction.embed.` / `decoder.embed.` — decoder input embedding
 - `decoder.output_proj.` / `joint.` / `lm_head.` — output projection layers
 
+### Conv weight-only INT8 via DequantizeLinear
+
+`quantize_dynamic` with `op_types_to_quantize=["Conv"]` produces `ConvInteger` nodes that ORT CPU EP does not support. Instead, manually compress Conv weights to INT8 and insert `DequantizeLinear` before the original `Conv` node:
+
+```python
+def compress_conv_weights_int8(model: onnx.ModelProto) -> int:
+    """Replace FP32 Conv weight initializers with INT8 + DequantizeLinear.
+    Only pointwise Conv (kernel=1) and depthwise Conv are compressed.
+    Feature extraction 3×3 Conv (pre_encode) stays FP32."""
+    init_map = {init.name: init for init in model.graph.initializer}
+    converted = 0
+    for node in list(model.graph.node):
+        if node.op_type != "Conv" or len(node.input) < 2:
+            continue
+        weight_name = node.input[1]
+        init = init_map.get(weight_name)
+        if init is None or init.data_type != onnx.TensorProto.FLOAT:
+            continue
+        dims = list(init.dims)
+        # Skip large-kernel feature extraction Conv
+        spatial_dims = dims[2:]
+        is_large_kernel = spatial_dims and any(d > 1 for d in spatial_dims)
+        is_pre_encode = "pre_encode" in weight_name
+        if is_large_kernel and is_pre_encode:
+            continue
+        # Per-channel quantization along axis 0
+        weight_fp32 = np.frombuffer(init.raw_data, dtype=np.float32).reshape(dims).copy()
+        abs_max = np.abs(weight_fp32).reshape(dims[0], -1).max(axis=1).astype(np.float32)
+        abs_max = np.where(abs_max == 0, 1.0, abs_max)
+        scale = (abs_max / 127.0).astype(np.float32)
+        weight_int8 = np.clip(
+            np.round(weight_fp32 / scale.reshape(-1, *([1] * (len(dims) - 1)))),
+            -128, 127
+        ).astype(np.int8)
+        # Create INT8 initializer, scale initializer, DequantizeLinear node
+        # ... insert DQ node before Conv, update Conv weight input
+        converted += 1
+    return converted
+```
+
+Key insight: Conv1d with kernel=1 is effectively a linear projection — safe to quantize. Only skip large-kernel Conv in feature extraction (e.g. 3×3 subsampling in `pre_encode`).
+
+### Relative positional encoding truncation
+
+Conformer models with relative positional encoding store a large `pos_enc.pe` tensor (e.g. `[1, 9999, 512]` = ~19 MiB). For streaming/chunk-based inference, most positions are never accessed. Truncate symmetrically around center to save space:
+
+```python
+def truncate_pos_enc(onnx_path: Path, max_seq_len: int = 600) -> None:
+    """Truncate pos_enc.pe symmetrically around center."""
+    model = onnx.load(onnx_path.as_posix())
+    for init in model.graph.initializer:
+        if not init.name.endswith("pos_enc.pe"):
+            continue
+        dims = list(init.dims)
+        new_pe_len = 2 * max_seq_len
+        if len(dims) != 3 or dims[1] <= new_pe_len:
+            break
+        old_len = dims[1]
+        old_center = old_len // 2
+        arr = np.frombuffer(init.raw_data, dtype=np.float32).reshape(dims).copy()
+        arr = arr[:, old_center - max_seq_len : old_center + max_seq_len, :]
+        # Replace initializer with truncated version
+        # IMPORTANT: Also find and update the center index constant
+        # (scalar INT64 initializer with value old_center + 1 → max_seq_len)
+        # Must handle both scalar dims=[] and dims=[1]
+```
+
+**Critical**: NeMo Conformer indexes `pos_enc.pe` from center (e.g. index 5000 for length 9999). Naive truncation from start breaks all attention — must truncate symmetrically and update the center constant. After truncation, clear stale `value_info` shape annotations.
+
+### Three-step INT8 quantization for Conformer models
+
+When targeting aggressive file size (e.g. Sortformer 473M FP32 → 120M INT8):
+
+1. **Truncate pos_enc** — symmetric truncation saves ~17 MiB per pos_enc tensor
+2. **Dynamic INT8 for MatMul/Gemm** — `quantize_dynamic(op_types_to_quantize=["MatMul", "Gemm"])` saves ~270 MiB
+3. **Manual INT8 for Conv weights** — DequantizeLinear wrapper saves ~38 MiB from pointwise Conv1d
+
+Results on Sortformer (4-speaker streaming diarization):
+
+| Metric | FP32 | INT8 |
+|--------|------|------|
+| File size | 473M | 120M |
+| xRT (speed factor) | 16.4x | 31x |
+| E2E diarize output | identical | identical |
+| Pred max abs diff | - | 0.04–0.07 |
+
 ### Practical notes
 
 - Do NOT hardcode ONNX node names — they change between exports. Always discover dynamically via weight name prefix matching.
-- `ConvInteger` is NOT supported by ORT CPU ExecutionProvider — use QDQ format (QuantizeLinear/DequantizeLinear wrapping) instead of operator-fused quantization for Conv ops.
+- `ConvInteger` is NOT supported by ORT CPU ExecutionProvider — do NOT pass `"Conv"` to `quantize_dynamic(op_types_to_quantize=...)`. Use manual DequantizeLinear wrapper instead (see above).
 - QDQ static quantization adds Q/DQ nodes that can make the model file **larger** than FP32. This is expected — the runtime benefit comes from kernel fusion, not file size reduction.
 - Always validate with E2E greedy/beam decode, not just per-layer numerical diff. A layer diff of 0.15 can mean 110% relative error if the signal magnitude is ~0.013.
 - INT4 quantization is experimental and often fails for audio encoders. Keep it behind an opt-in flag (`--int4`).
+- When verifying streaming/diarization models with random state (spkcache, fifo), prediction diff can fluctuate 0.04–0.07 across runs. Use tolerant thresholds (pred_tol=0.08, emb_tol=4.0).
+- ONNX scalar initializers can have `dims=[]` (empty) or `dims=[1]` — always handle both when searching for constants to update.
 
 ## Common Export Issues
 
 1. **`torch._dynamo.exc.Unsupported`** — An op is not traceable by dynamo. Check if the op has a decomposition registered; if not, wrap it with `torch.compiler.allow_in_graph` or file an upstream issue. Do not silently fall back to `dynamo=False`.
 2. **STFT / FFT export fails** — Likely running on opset < 17 or torch < 2.9.1. Verify environment baseline first.
 3. **Shape mismatch in verification** — Usually caused by dynamic axes not declared during export. Ensure all variable-length dims (batch, time) are listed in `dynamic_axes`.
+4. **`ConvInteger(10) NOT_IMPLEMENTED`** — Caused by passing `"Conv"` to `quantize_dynamic`. ORT CPU EP does not implement `ConvInteger`. Use manual weight-only INT8 with DequantizeLinear wrapper instead.
+5. **Attention output garbage after pos_enc truncation** — NeMo Conformer relative positional encoding is indexed from center (e.g. index 5000 for pe length 9999). Truncating from start makes all indices out of bounds. Must truncate symmetrically around center and update the center index constant.
